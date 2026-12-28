@@ -25,7 +25,7 @@ jobs:
 
   deploy:
     needs: test
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.AWS_DEPLOY_ROLE_ARN != ''
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     concurrency: deploy
     permissions:
@@ -33,9 +33,21 @@ jobs:
       id-token: write   # short-lived AWS sign-in, no stored AWS keys
     steps:
       - uses: actions/checkout@v4
+      - name: Check settings
+        env:
+          AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN || secrets.AWS_DEPLOY_ROLE_ARN }}
+          WISTIA_TOKEN: ${{ secrets.WISTIA_TOKEN }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          DASHBOARD_ALLOWED_CIDR: ${{ secrets.DASHBOARD_ALLOWED_CIDR }}
+        run: |
+          missing=0
+          for name in AWS_DEPLOY_ROLE_ARN WISTIA_TOKEN SLACK_WEBHOOK_URL DASHBOARD_ALLOWED_CIDR; do
+            if [ -n "${!name}" ]; then echo "found    $name"; else echo "MISSING  $name"; missing=1; fi
+          done
+          exit $missing
       - uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN || secrets.AWS_DEPLOY_ROLE_ARN }}
           aws-region: us-east-1
       - name: Deploy
         run: bash scripts/deploy.sh
