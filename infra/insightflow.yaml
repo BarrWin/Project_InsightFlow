@@ -1,0 +1,580 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Project InsightFlow - webhooks, daily batch, S3 data lake and Streamlit dashboard.
+
+Parameters:
+  CodeBucket:
+    Type: String
+  WistiaToken:
+    Type: String
+    NoEcho: true
+    MinLength: 10
+  SlackWebhookUrl:
+    Type: String
+    NoEcho: true
+    AllowedPattern: https://hooks\.slack\.com/.+
+    ConstraintDescription: must be a Slack incoming webhook URL
+  CloseSignatureKey:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: From the Close webhook subscription. Until it is set, /crm answers 503 and Close keeps retrying.
+  CalendlySigningKey:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: From the Calendly webhook subscription. Until it is set, /calendly answers 503.
+  AllowUnsignedWebhooks:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "false"
+    Description: Set to true only if the SME cannot share a signing key. Anyone who knows the URL could then post events.
+  MediaIds:
+    Type: String
+    Default: 8hunphufxp,9k4tbcdfg0
+  MediaChannels:
+    Type: String
+    Default: none
+    Description: "Optional, when a video title does not name its channel. Example: 8hunphufxp=facebook_paid_ads"
+  DashboardAllowedCidr:
+    Type: String
+    Description: Who can open the dashboard, for example your own IP address followed by /32
+    AllowedPattern: '(\d{1,3}\.){3}\d{1,3}/\d{1,2}'
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Resources:
+  # ---------------------------------------------------------------- Storage
+  BronzeBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: LeadQueuePolicy
+    Properties:
+      BucketName: !Sub insightflow-bronze-${AWS::AccountId}
+      PublicAccessBlockConfiguration: &private
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      NotificationConfiguration:
+        QueueConfigurations:
+          - Event: s3:ObjectCreated:*
+            Queue: !GetAtt LeadQueue.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - {Name: prefix, Value: crm/source/}
+                  - {Name: suffix, Value: .json}
+
+  LakeBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub insightflow-lake-${AWS::AccountId}
+      PublicAccessBlockConfiguration: *private
+
+  AthenaResultsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub insightflow-athena-${AWS::AccountId}
+      PublicAccessBlockConfiguration: *private
+      LifecycleConfiguration:
+        Rules:
+          - {Id: expire, Status: Enabled, ExpirationInDays: 7}
+
+  # ---------------------------------------------------------------- Real time
+  LeadDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: insightflow-leads-dlq
+      MessageRetentionPeriod: 1209600
+
+  LeadQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: insightflow-leads-delay
+      DelaySeconds: 600        # the 10-minute wait for a lead owner
+      VisibilityTimeout: 300   # time between retries
+      MessageRetentionPeriod: 345600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt LeadDeadLetterQueue.Arn
+        maxReceiveCount: 6
+
+  LeadQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref LeadQueue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: s3.amazonaws.com}
+            Action: sqs:SendMessage
+            Resource: !GetAtt LeadQueue.Arn
+            Condition:
+              ArnLike: {aws:SourceArn: !Sub "arn:aws:s3:::insightflow-bronze-${AWS::AccountId}"}
+              StringEquals: {aws:SourceAccount: !Ref AWS::AccountId}
+
+  ReceiverRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: insightflow-app-receiver
+      AssumeRolePolicyDocument: &lambdaTrust
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole]
+      Policies:
+        - PolicyName: store-events
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource:
+                  - !Sub arn:aws:s3:::insightflow-bronze-${AWS::AccountId}/crm/source/*
+                  - !Sub arn:aws:s3:::insightflow-bronze-${AWS::AccountId}/crm/archive/*
+                  - !Sub arn:aws:s3:::insightflow-bronze-${AWS::AccountId}/calendly/events/*
+
+  WebhookReceiver:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: insightflow-webhook-receiver
+      Runtime: python3.13
+      Handler: app.handler
+      Code: ../src/lambdas/webhook_receiver
+      Role: !GetAtt ReceiverRole.Arn
+      Timeout: 10
+      MemorySize: 256
+      Environment:
+        Variables:
+          BRONZE_BUCKET: !Ref BronzeBucket
+          SLACK_WEBHOOK_URL: !Ref SlackWebhookUrl
+          CLOSE_SIGNATURE_KEY: !Ref CloseSignatureKey
+          CALENDLY_SIGNING_KEY: !Ref CalendlySigningKey
+          ALLOW_UNSIGNED: !Ref AllowUnsignedWebhooks
+
+  EnricherRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: insightflow-app-enricher
+      AssumeRolePolicyDocument: *lambdaTrust
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole]
+      Policies:
+        - PolicyName: enrich-leads
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "${BronzeBucket.Arn}/crm/*"
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource:
+                  - !Sub "${BronzeBucket.Arn}/crm/target/*"
+                  - !Sub "${BronzeBucket.Arn}/crm/notified/*"
+              - Effect: Allow   # needed to tell "file not there" from "no access"
+                Action: s3:ListBucket
+                Resource: !GetAtt BronzeBucket.Arn
+              - Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes]
+                Resource: !GetAtt LeadQueue.Arn
+
+  LeadEnricher:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: insightflow-lead-enricher
+      Runtime: python3.13
+      Handler: app.handler
+      Code: ../src/lambdas/lead_enricher
+      Role: !GetAtt EnricherRole.Arn
+      Timeout: 45
+      MemorySize: 256
+      Environment:
+        Variables:
+          BRONZE_BUCKET: !Ref BronzeBucket
+          SLACK_WEBHOOK_URL: !Ref SlackWebhookUrl
+
+  LeadQueueTrigger:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt LeadQueue.Arn
+      FunctionName: !Ref LeadEnricher
+      BatchSize: 1
+      FunctionResponseTypes: [ReportBatchItemFailures]
+
+  WebhookApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: insightflow-webhooks
+      ProtocolType: HTTP
+
+  WebhookStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref WebhookApi
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings: {ThrottlingBurstLimit: 50, ThrottlingRateLimit: 25}
+
+  WebhookIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref WebhookApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt WebhookReceiver.Arn
+      PayloadFormatVersion: "2.0"
+
+  CrmRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref WebhookApi
+      RouteKey: POST /crm
+      Target: !Sub integrations/${WebhookIntegration}
+
+  CalendlyRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref WebhookApi
+      RouteKey: POST /calendly
+      Target: !Sub integrations/${WebhookIntegration}
+
+  ApiCanCallReceiver:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref WebhookReceiver
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${WebhookApi}/*
+
+  # ---------------------------------------------------------------- Daily batch
+  SilverDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput: {Name: insightflow_silver}
+
+  GoldDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput: {Name: insightflow_gold}
+
+  AthenaWorkGroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: insightflow
+      RecursiveDeleteOption: true
+      WorkGroupConfiguration:
+        EnforceWorkGroupConfiguration: true
+        BytesScannedCutoffPerQuery: 10737418240
+        ResultConfiguration:
+          OutputLocation: !Sub s3://${AthenaResultsBucket}/results/
+
+  GlueRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: insightflow-app-glue
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {Service: glue.amazonaws.com}, Action: sts:AssumeRole}
+      Policies:
+        - PolicyName: run-jobs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject, s3:ListBucket, s3:GetBucketLocation]
+                Resource:
+                  - !GetAtt BronzeBucket.Arn
+                  - !Sub "${BronzeBucket.Arn}/*"
+                  - !GetAtt LakeBucket.Arn
+                  - !Sub "${LakeBucket.Arn}/*"
+                  - !GetAtt AthenaResultsBucket.Arn
+                  - !Sub "${AthenaResultsBucket.Arn}/*"
+              - Effect: Allow
+                Action: [s3:GetObject, s3:ListBucket]
+                Resource:
+                  - !Sub arn:aws:s3:::${CodeBucket}
+                  - !Sub arn:aws:s3:::${CodeBucket}/*
+              - Effect: Allow
+                Action: [glue:GetDatabase, glue:GetTable, glue:GetTables, glue:GetPartitions, glue:CreateTable, glue:UpdateTable]
+                Resource:
+                  - !Sub arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog
+                  - !Sub arn:aws:glue:${AWS::Region}:${AWS::AccountId}:database/default
+                  - !Sub arn:aws:glue:${AWS::Region}:${AWS::AccountId}:database/insightflow_*
+                  - !Sub arn:aws:glue:${AWS::Region}:${AWS::AccountId}:table/insightflow_*/*
+              - Effect: Allow
+                Action: [athena:StartQueryExecution, athena:GetQueryExecution, athena:GetQueryResults]
+                Resource: !Sub arn:aws:athena:${AWS::Region}:${AWS::AccountId}:workgroup/insightflow
+              - Effect: Allow
+                Action: sqs:GetQueueAttributes
+                Resource: !GetAtt LeadDeadLetterQueue.Arn
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws-glue/*
+
+  IngestJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: insightflow-1-ingest
+      Role: !GetAtt GlueRole.Arn
+      Command:
+        Name: pythonshell
+        PythonVersion: "3.9"
+        ScriptLocation: !Sub s3://${CodeBucket}/glue/ingest.py
+      GlueVersion: "3.0"
+      MaxCapacity: 0.0625
+      MaxRetries: 2
+      Timeout: 120
+      ExecutionProperty: {MaxConcurrentRuns: 1}
+      DefaultArguments:
+        --bronze_bucket: !Ref BronzeBucket
+        --media_ids: !Ref MediaIds
+        --start_date: none
+        --wistia_token: !Ref WistiaToken
+        --slack_webhook_url: !Ref SlackWebhookUrl
+        --dlq_url: !Ref LeadDeadLetterQueue
+
+  SilverJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: insightflow-2-silver
+      Role: !GetAtt GlueRole.Arn
+      Command:
+        Name: glueetl
+        PythonVersion: "3"
+        ScriptLocation: !Sub s3://${CodeBucket}/glue/silver.py
+      GlueVersion: "5.0"
+      WorkerType: G.1X
+      NumberOfWorkers: 2
+      MaxRetries: 2
+      Timeout: 30
+      DefaultArguments:
+        --extra-py-files: !Sub s3://${CodeBucket}/glue/jobutil.py
+        --TempDir: !Sub s3://${LakeBucket}/tmp/
+        --bronze_bucket: !Ref BronzeBucket
+        --lake_bucket: !Ref LakeBucket
+        --silver_db: !Ref SilverDatabase
+        --slack_webhook_url: !Ref SlackWebhookUrl
+
+  GoldJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: insightflow-3-gold
+      Role: !GetAtt GlueRole.Arn
+      Command:
+        Name: glueetl
+        PythonVersion: "3"
+        ScriptLocation: !Sub s3://${CodeBucket}/glue/gold.py
+      GlueVersion: "5.0"
+      WorkerType: G.1X
+      NumberOfWorkers: 2
+      MaxRetries: 2
+      Timeout: 30
+      DefaultArguments:
+        --extra-py-files: !Sub s3://${CodeBucket}/glue/jobutil.py
+        --TempDir: !Sub s3://${LakeBucket}/tmp/
+        --lake_bucket: !Ref LakeBucket
+        --silver_db: !Ref SilverDatabase
+        --gold_db: !Ref GoldDatabase
+        --workgroup: !Ref AthenaWorkGroup
+        --views_sql: !Sub s3://${CodeBucket}/glue/views.sql
+        --media_channels: !Ref MediaChannels
+        --slack_webhook_url: !Ref SlackWebhookUrl
+
+  DailyWorkflow:
+    Type: AWS::Glue::Workflow
+    Properties:
+      Name: insightflow-daily
+      MaxConcurrentRuns: 1
+
+  StartDaily:
+    Type: AWS::Glue::Trigger
+    Properties:
+      Name: insightflow-start-daily
+      Type: SCHEDULED
+      Schedule: cron(0 12 * * ? *)   # 7:00 AM EST, one hour after the ad spend file arrives
+      StartOnCreation: true
+      WorkflowName: !Ref DailyWorkflow
+      Actions: [{JobName: !Ref IngestJob}]
+
+  AfterIngest:
+    Type: AWS::Glue::Trigger
+    Properties:
+      Name: insightflow-after-ingest
+      Type: CONDITIONAL
+      StartOnCreation: true
+      WorkflowName: !Ref DailyWorkflow
+      Predicate:
+        Conditions: [{LogicalOperator: EQUALS, JobName: !Ref IngestJob, State: SUCCEEDED}]
+      Actions: [{JobName: !Ref SilverJob}]
+
+  AfterSilver:
+    Type: AWS::Glue::Trigger
+    Properties:
+      Name: insightflow-after-silver
+      Type: CONDITIONAL
+      StartOnCreation: true
+      WorkflowName: !Ref DailyWorkflow
+      Predicate:
+        Conditions: [{LogicalOperator: EQUALS, JobName: !Ref SilverJob, State: SUCCEEDED}]
+      Actions: [{JobName: !Ref GoldJob}]
+
+  # ---------------------------------------------------------------- Dashboard
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/24
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: insightflow}]
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref Vpc, InternetGatewayId: !Ref InternetGateway}
+  Subnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.0.0/26
+      MapPublicIpOnLaunch: true
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref Vpc}
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId: !Ref RouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+  SubnetRoute:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref Subnet, RouteTableId: !Ref RouteTable}
+
+  DashboardSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: InsightFlow dashboard, allowed addresses only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 8501, ToPort: 8501, CidrIp: !Ref DashboardAllowedCidr}
+
+  DashboardRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: insightflow-app-dashboard
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: sts:AssumeRole}
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore]
+      Policies:
+        - PolicyName: read-gold
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [athena:StartQueryExecution, athena:GetQueryExecution, athena:GetQueryResults]
+                Resource: !Sub arn:aws:athena:${AWS::Region}:${AWS::AccountId}:workgroup/insightflow
+              - Effect: Allow
+                Action: [glue:GetDatabase, glue:GetTable, glue:GetTables, glue:GetPartitions]
+                Resource:
+                  - !Sub arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog
+                  - !Sub arn:aws:glue:${AWS::Region}:${AWS::AccountId}:database/insightflow_gold
+                  - !Sub arn:aws:glue:${AWS::Region}:${AWS::AccountId}:table/insightflow_gold/*
+              - Effect: Allow
+                Action: [s3:GetObject]
+                Resource:
+                  - !Sub "${LakeBucket.Arn}/gold/*"
+                  - !Sub "${AthenaResultsBucket.Arn}/*"
+                  - !Sub arn:aws:s3:::${CodeBucket}/dashboard/*
+              - Effect: Allow
+                Action: [s3:ListBucket, s3:GetBucketLocation]
+                Resource:
+                  - !GetAtt LakeBucket.Arn
+                  - !GetAtt AthenaResultsBucket.Arn
+                  - !Sub arn:aws:s3:::${CodeBucket}
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub "${AthenaResultsBucket.Arn}/*"
+
+  DashboardProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: insightflow-app-dashboard
+      Roles: [!Ref DashboardRole]
+
+  DashboardServer:
+    Type: AWS::EC2::Instance
+    DependsOn: [DefaultRoute, SubnetRoute]
+    Properties:
+      InstanceType: t3.small
+      ImageId: !Ref AmiId
+      IamInstanceProfile: !Ref DashboardProfile
+      SubnetId: !Ref Subnet
+      SecurityGroupIds: [!Ref DashboardSecurityGroup]
+      MetadataOptions: {HttpTokens: required}
+      Tags: [{Key: Name, Value: insightflow-dashboard}]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euxo pipefail
+          dnf install -y python3.11 python3.11-pip
+          useradd --system --create-home streamlit
+          mkdir -p /opt/dashboard
+          aws s3 sync s3://${CodeBucket}/dashboard/ /opt/dashboard/
+          python3.11 -m venv /opt/venv
+          /opt/venv/bin/pip install --no-cache-dir -r /opt/dashboard/requirements.txt
+          cat > /etc/systemd/system/dashboard.service <<'UNIT'
+          [Unit]
+          Description=InsightFlow dashboard
+          After=network-online.target
+          [Service]
+          User=streamlit
+          WorkingDirectory=/opt/dashboard
+          Environment=AWS_DEFAULT_REGION=${AWS::Region}
+          Environment=ATHENA_DATABASE=${GoldDatabase}
+          Environment=ATHENA_WORKGROUP=${AthenaWorkGroup}
+          ExecStart=/opt/venv/bin/streamlit run app.py --server.port 8501 --server.headless true --browser.gatherUsageStats false
+          Restart=always
+          RestartSec=5
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+          # Picks up new dashboard code within five minutes of a deploy
+          cat > /etc/systemd/system/dashboard-sync.service <<'UNIT'
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/bin/aws s3 sync s3://${CodeBucket}/dashboard/ /opt/dashboard/ --region ${AWS::Region}
+          UNIT
+          cat > /etc/systemd/system/dashboard-sync.timer <<'UNIT'
+          [Timer]
+          OnBootSec=1min
+          OnUnitActiveSec=5min
+          [Install]
+          WantedBy=timers.target
+          UNIT
+          systemctl daemon-reload
+          systemctl enable --now dashboard.service dashboard-sync.timer
+
+  DashboardAddress:   # keeps the same address when the server is stopped and started
+    Type: AWS::EC2::EIP
+    DependsOn: GatewayAttachment
+    Properties:
+      Domain: vpc
+      InstanceId: !Ref DashboardServer
+
+Outputs:
+  CrmWebhookUrl:
+    Description: Send to the SME for the Close webhook
+    Value: !Sub https://${WebhookApi}.execute-api.${AWS::Region}.amazonaws.com/crm
+  CalendlyWebhookUrl:
+    Description: Send to the SME for the Calendly webhook
+    Value: !Sub https://${WebhookApi}.execute-api.${AWS::Region}.amazonaws.com/calendly
+  DashboardUrl:
+    Value: !Sub http://${DashboardAddress.PublicIp}:8501
+  DashboardServerId:
+    Value: !Ref DashboardServer
+  WorkflowName:
+    Value: !Ref DailyWorkflow

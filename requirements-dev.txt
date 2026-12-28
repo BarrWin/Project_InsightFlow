@@ -1,0 +1,10 @@
+boto3
+duckdb>=1.1
+moto[s3,sqs,glue]
+pyspark==3.5.4
+pytest
+pytz
+ruff
+cfn-lint
+pandas
+setuptools

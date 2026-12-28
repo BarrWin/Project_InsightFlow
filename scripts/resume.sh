@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Starts the daily run and the dashboard server again.
+set -euo pipefail
+ID=$(aws cloudformation describe-stacks --stack-name insightflow \
+  --query "Stacks[0].Outputs[?OutputKey=='DashboardServerId'].OutputValue" --output text)
+aws glue start-trigger --name insightflow-start-daily
+aws ec2 start-instances --instance-ids "$ID" >/dev/null
+echo "Running again."

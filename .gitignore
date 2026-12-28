@@ -1,0 +1,27 @@
+# macOS / editors
+.DS_Store
+.vscode/
+.idea/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.ipynb_checkpoints/
+.pytest_cache/
+.ruff_cache/
+
+# Secrets
+.env
+*.pem
+*.key
+
+# Requirements document (contains a live API token)
+*.docx
+
+# Build output
+packaged.yaml
+spark-warehouse/
+metastore_db/
+derby.log

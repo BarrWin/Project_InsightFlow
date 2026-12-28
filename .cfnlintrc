@@ -1,0 +1,2 @@
+# The deploy script runs "aws cloudformation package" first, which handles both of these.
+ignore_checks: [W1101, W3002]
