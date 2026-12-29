@@ -54,11 +54,26 @@ def run_workflow():
         print(
             f"{name}: {state}, {sum(a.get('ExecutionTime', 0) for a in attempts)} seconds, {len(attempts)} attempt(s)"
         )
+        if attempts and name == "insightflow-1-ingest":
+            print("\n".join("    " + line for line in ingest_messages(attempts[-1]["Id"])))
         if state != "SUCCEEDED":
             ok = False
             if attempts:
                 print("   ", attempts[-1].get("ErrorMessage", "")[:300])
     return ok
+
+
+def ingest_messages(run_id):
+    """The job's own progress lines. They hold counts and error types, never data."""
+    events = aws(
+        "logs", "get-log-events", "--log-group-name", "/aws-glue/python-jobs/output", "--log-stream-name", run_id
+    )
+    lines = [line for event in events["events"] for line in event["message"].splitlines()]
+    return [
+        line[:300]
+        for line in lines
+        if line.startswith(("Ad spend", "Wistia", "Late owners", "Stuck leads", "Leads in"))
+    ]
 
 
 def count(table):
