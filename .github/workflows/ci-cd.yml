@@ -44,6 +44,11 @@ jobs:
           for name in AWS_DEPLOY_ROLE_ARN WISTIA_TOKEN SLACK_WEBHOOK_URL DASHBOARD_ALLOWED_CIDR; do
             if [ -n "${!name}" ]; then echo "found    $name"; else echo "MISSING  $name"; missing=1; fi
           done
+          # Catches a cut-off token or stray characters without printing it
+          if [[ -n "$WISTIA_TOKEN" && ! "$WISTIA_TOKEN" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "WRONG    WISTIA_TOKEN should be exactly 64 letters and numbers, with nothing before or after"
+            missing=1
+          fi
           exit $missing
       - uses: aws-actions/configure-aws-credentials@v4
         with:
