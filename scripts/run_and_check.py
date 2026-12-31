@@ -92,7 +92,7 @@ def count(table):
 
 
 def webhook_status(url):
-    """An unsigned request must be refused: 401 with a key set, 503 before that."""
+    """Send an empty unsigned request and return the status code."""
     request = urllib.request.Request(url, data=b"{}", headers={"content-type": "application/json"})
     try:
         return urllib.request.urlopen(request, timeout=20).status
@@ -107,12 +107,17 @@ def main():
             rows = count(table)
             print(f"{table}: {rows}")
             ok = ok and not rows.startswith("ERROR")
-    outputs = aws("cloudformation", "describe-stacks", "--stack-name", "insightflow")["Stacks"][0]["Outputs"]
-    for output in outputs:
+    stack = aws("cloudformation", "describe-stacks", "--stack-name", "insightflow")["Stacks"][0]
+    allow_unsigned = any(
+        p["ParameterKey"] == "AllowUnsignedWebhooks" and p["ParameterValue"] == "true" for p in stack["Parameters"]
+    )
+    for output in stack["Outputs"]:
         if output["OutputKey"].endswith("WebhookUrl"):
             code = webhook_status(output["OutputValue"])
             print(f"{output['OutputKey']} unsigned request: {code}")
-            ok = ok and code in (401, 503)
+            # Calendly may answer 200 when the stack is set to accept unsigned requests
+            unsigned_ok = output["OutputKey"] == "CalendlyWebhookUrl" and allow_unsigned
+            ok = ok and code in ((200,) if unsigned_ok else (401, 503))
     sys.exit(0 if ok else 1)
 
 
