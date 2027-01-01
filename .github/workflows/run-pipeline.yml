@@ -1,7 +1,12 @@
-name: Run the daily pipeline now
+name: Run or check the daily pipeline
 
 on:
   workflow_dispatch:
+    inputs:
+      status_only:
+        description: Only report on recent runs, without starting one
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -19,4 +24,4 @@ jobs:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN || secrets.AWS_DEPLOY_ROLE_ARN }}
           aws-region: us-east-1
       - name: Run and check
-        run: python scripts/run_and_check.py
+        run: python scripts/run_and_check.py ${{ inputs.status_only && '--status' || '' }}

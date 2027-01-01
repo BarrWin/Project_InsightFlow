@@ -1,5 +1,7 @@
 """Starts the daily workflow, waits for it, then checks the tables and webhooks.
 
+With --status it starts nothing: it lists recent runs and reports on the latest one.
+
 Prints only job status and row counts, because logs of a public repo are public.
 """
 
@@ -9,6 +11,8 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 WORKFLOW = "insightflow-daily"
 TABLES = [
@@ -43,6 +47,31 @@ def run_workflow():
         run = aws("glue", "get-workflow-run", "--name", WORKFLOW, "--run-id", run_id, "--include-graph")["Run"]
         if run["Status"] != "RUNNING":
             break
+    return report(run)
+
+
+def eastern(stamp):
+    return datetime.fromisoformat(stamp).astimezone(ZoneInfo("America/New_York")).strftime("%a %b %d %I:%M %p")
+
+
+def latest_run():
+    """Lists the recent runs and returns the newest one with its job details."""
+    runs = aws("glue", "get-workflow-runs", "--name", WORKFLOW, "--max-results", "10")["Runs"]
+    runs.sort(key=lambda run: datetime.fromisoformat(run["StartedOn"]), reverse=True)
+    if not runs:
+        raise SystemExit("The workflow has never run")
+    for run in runs:
+        jobs = run.get("Statistics", {})
+        print(
+            f"run {eastern(run['StartedOn'])} Eastern: {run['Status']}, "
+            f"{jobs.get('SucceededActions', 0)} of {jobs.get('TotalActions', 0)} jobs succeeded"
+        )
+    return aws(
+        "glue", "get-workflow-run", "--name", WORKFLOW, "--run-id", runs[0]["WorkflowRunId"], "--include-graph"
+    )["Run"]
+
+
+def report(run):
     ok = True
     done = {}
     for node in run["Graph"]["Nodes"]:
@@ -101,7 +130,7 @@ def webhook_status(url):
 
 
 def main():
-    ok = run_workflow()
+    ok = report(latest_run()) if "--status" in sys.argv else run_workflow()
     if ok:
         for table in TABLES:
             rows = count(table)
